@@ -53,6 +53,12 @@ of this distribution.
 #include <string.h>
 #include <stdio.h>
 
+#ifdef __PPC__
+#define EIEIO __asm__ volatile ("eieio" ::: "memory")
+#else
+#define EIEIO do {} while(0)
+#endif
+
 /* EPICS includes */
 #include <drvIpac.h>
 #include <iocsh.h>
@@ -165,7 +171,24 @@ static void rebootCallback(void *drvPvt);
 
 typedef struct ip330ADCregs {
     unsigned short control;
-#if BYTE_ORDER==__BIG_ENDIAN
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__)
+#  if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#    define IP330_BIG_ENDIAN 1
+#  else
+#    define IP330_BIG_ENDIAN 0
+#  endif
+#elif defined(BYTE_ORDER) && defined(BIG_ENDIAN)
+#  if BYTE_ORDER == BIG_ENDIAN
+#    define IP330_BIG_ENDIAN 1
+#  else
+#    define IP330_BIG_ENDIAN 0
+#  endif
+#elif defined(__BIG_ENDIAN__) || defined(_BIG_ENDIAN)
+#  define IP330_BIG_ENDIAN 1
+#else
+#  define IP330_BIG_ENDIAN 0
+#endif
+#if IP330_BIG_ENDIAN
     unsigned char timePrescale;
     unsigned char intVector;
 #else
@@ -173,7 +196,7 @@ typedef struct ip330ADCregs {
     unsigned char timePrescale;
 #endif
     unsigned short conversionTime;
-#if BYTE_ORDER==__BIG_ENDIAN
+#if IP330_BIG_ENDIAN
     unsigned char endChanVal;
     unsigned char startChanVal;
 #else
@@ -485,8 +508,11 @@ int initIp330(const char *portName, ushort_t carrier, ushort_t slot,
     pPvt->regs->control = 0x0000;
     pPvt->regs->control |= CTL_OUTPUT_STRAIGHT_BINARY; /* Output Data Format = Straight Binary */
     setTrigger(pPvt, TRIGGER_DIRECTION);
-    setScanMode(pPvt, SCAN_MODE);
-    pPvt->regs->control |= CTL_TIMER_ENABLE; /* Timer Enable = Enable */
+    /* Set scanMode in software (needed for setScanPeriod math) but do NOT
+     * write scan mode or timer-enable to hardware yet — the ip330 must be
+     * idle during calibration.  Burst-continuous + timer would start
+     * autonomous conversions that corrupt the calibrate burst-single. */
+    pPvt->scanMode = SCAN_MODE;
     setScanPeriod(pPvt, pPvt->pasynUser, MICROSECONDS_PER_SCAN/1.e6);
     if(pPvt->type==differential) {
         pPvt->regs->control |= CTL_INPUT_DIFFERENTIAL;
@@ -501,6 +527,9 @@ int initIp330(const char *portName, ushort_t carrier, ushort_t slot,
         setGainPrivate(pPvt, pPvt->range, 0, i);
     }
     setSecondsBetweenCalibrate(pPvt, pPvt->pasynUser, SECONDS_BETWEEN_CALIBRATE);
+    /* NOW arm scan mode and timer on hardware, after calibration is done */
+    setScanMode(pPvt, pPvt->scanMode);
+    pPvt->regs->control |= CTL_TIMER_ENABLE;
 
     /* Enable interrupts on carrier card */
     ipmIrqCmd(pPvt->carrier, pPvt->slot, 0, ipac_irqEnable);
@@ -875,7 +904,8 @@ static void waitNewData(drvIp330Pvt *pPvt)
     while(ntimes++ < MAX_TIMES) {
         if (pPvt->regs->newData[1]==0xffff) return;
     }
-    errlogPrintf("drvIp330::waitNewData time out\n");
+    errlogPrintf("drvIp330::waitNewData TIMEOUT nd[0]=0x%04x nd[1]=0x%04x\n",
+        pPvt->regs->newData[0], pPvt->regs->newData[1]);
 }
 
 static asynStatus setSecondsBetweenCalibrate(void *drvPvt, asynUser *pasynUser,
@@ -925,13 +955,16 @@ static int calibrate(drvIp330Pvt *pPvt, int channel)
     /* determine count_callo */
     saveStartChanVal = pPvt->regs->startChanVal;
     saveEndChanVal = pPvt->regs->endChanVal;
-    pPvt->regs->endChanVal = 31;
     pPvt->regs->startChanVal = 0;
-    for (i = 0; i < MAX_IP330_CHANNELS; i++) 
+    pPvt->regs->endChanVal = MAX_IP330_CHANNELS - 1;
+    for (i = 0; i < MAX_IP330_CHANNELS; i++)
         pPvt->regs->gain[i] = pPvt->chanSettings[channel].gain;
-    pPvt->regs->control = CTL_SCAN_BURST_SINGLE | CTL_OUTPUT_STRAIGHT_BINARY | 
+    EIEIO;
+    pPvt->regs->control = CTL_SCAN_BURST_SINGLE | CTL_OUTPUT_STRAIGHT_BINARY |
                          (CTL_INPUT_MASK & (pPvt->chanSettings[channel].ctl_callo));
+    EIEIO;
     pPvt->regs->startConvert = 0x0001;
+    EIEIO;
     waitNewData(pPvt);
     /* Ignore first set of data so that adc has time to settle */
     pPvt->regs->startConvert = 0x0001;
@@ -948,9 +981,11 @@ static int calibrate(drvIp330Pvt *pPvt, int channel)
     }
     count_callo = ((double)sum)/(double)MAX_IP330_CHANNELS;
     /* determine count_calhi */
-    pPvt->regs->control = CTL_SCAN_BURST_SINGLE | CTL_OUTPUT_STRAIGHT_BINARY | 
+    pPvt->regs->control = CTL_SCAN_BURST_SINGLE | CTL_OUTPUT_STRAIGHT_BINARY |
                          (CTL_INPUT_MASK & (pPvt->chanSettings[channel].ctl_calhi));
+    EIEIO;
     pPvt->regs->startConvert = 0x0001;
+    EIEIO;
     waitNewData(pPvt);
     /* Ignore first set of data so that adc has time to settle */
     pPvt->regs->startConvert = 0x0001;
@@ -987,7 +1022,6 @@ static int calibrate(drvIp330Pvt *pPvt, int channel)
     /* restore control and gain values */
     pPvt->regs->control &= DISABLE_SCAN_AND_INTERRUPT;
     pPvt->regs->control = saveControl;
-    /* Restore pre - calibrate control register state */
     pPvt->regs->startChanVal = saveStartChanVal;
     pPvt->regs->endChanVal = saveEndChanVal;
     for (i = 0; i < MAX_IP330_CHANNELS; i++) 
